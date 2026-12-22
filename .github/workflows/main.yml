@@ -1,4 +1,4 @@
-herename: Build Phone Agent APK
+name: Build Phone Agent APK
 # Ye ek hi file poora app bana deti hai. Kuch aur upload nahi karna.
 on:
   push:
