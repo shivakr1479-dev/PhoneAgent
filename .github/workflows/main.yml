@@ -1,4 +1,4 @@
-name: Build Phone Agent APK
+herename: Build Phone Agent APK
 # Ye ek hi file poora app bana deti hai. Kuch aur upload nahi karna.
 on:
   push:
@@ -194,6 +194,14 @@ jobs:
                       }
                   })
                   root.addView(Button(this).apply {
+                      text = "Test: abhi sunao (wave dikhega)"
+                      setOnClickListener {
+                          val s = AgentService.instance
+                          if (s == null) Toast.makeText(this@MainActivity, "Pehle Accessibility me Phone Agent ON karo", Toast.LENGTH_LONG).show()
+                          else s.triggerListen()
+                      }
+                  })
+                  root.addView(Button(this).apply {
                       text = "Mic permission do"
                       setOnClickListener { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1) }
                   })
@@ -259,6 +267,60 @@ jobs:
           }
           __END__
           mkdir -p app/src/main/java/com/example/phoneagent
+          cat > app/src/main/java/com/example/phoneagent/WaveView.kt <<'__END__'
+          package com.example.phoneagent
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.View
+          import kotlin.math.sin
+
+          // Awaaz ke saath naachti rangeen bars (cyan -> purple)
+          class WaveView(ctx: Context) : View(ctx) {
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+              private val n = 9
+              private val hs = FloatArray(n) { 0.15f }
+              @Volatile var level = 0f
+              private var phase = 0f
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      phase += 0.4f
+                      for (i in 0 until n) {
+                          val wobble = (sin((phase + i * 0.8f).toDouble()).toFloat() + 1f) / 2f
+                          val target = 0.14f + 0.10f * wobble + level * (0.35f + 0.55f * wobble)
+                          hs[i] += (target - hs[i]) * 0.45f
+                      }
+                      level *= 0.88f
+                      invalidate()
+                      postDelayed(this, 35)
+                  }
+              }
+
+              override fun onVisibilityAggregated(isVisible: Boolean) {
+                  super.onVisibilityAggregated(isVisible)
+                  removeCallbacks(tick)
+                  if (isVisible) post(tick)
+              }
+
+              override fun onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow() }
+
+              override fun onDraw(c: Canvas) {
+                  val w = width.toFloat(); val h = height.toFloat()
+                  val gap = w / n
+                  paint.strokeWidth = gap * 0.55f
+                  for (i in 0 until n) {
+                      val x = gap * (i + 0.5f)
+                      val half = h / 2f * hs[i].coerceIn(0.1f, 1f)
+                      paint.color = Color.HSVToColor(floatArrayOf(185f + i * 12f, 0.65f, 1f))
+                      c.drawLine(x, h / 2f - half, x, h / 2f + half, paint)
+                  }
+              }
+          }
+          __END__
+          mkdir -p app/src/main/java/com/example/phoneagent
           cat > app/src/main/java/com/example/phoneagent/AgentService.kt <<'__END__'
           package com.example.phoneagent
 
@@ -271,6 +333,11 @@ jobs:
           import android.content.Intent
           import android.content.SharedPreferences
           import android.graphics.Path
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.text.TextUtils
+          import android.widget.LinearLayout
+          import android.widget.TextView
           import android.graphics.PixelFormat
           import android.graphics.Rect
           import android.net.Uri
@@ -301,7 +368,8 @@ jobs:
           // Free tier wale models. Ek na chale (limit/404) to agla try hota hai.
           private val MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash")
           private val BLOCKED = listOf("phonepe", "paytm", "paisa", "bhim", "upi", "bank", "wallet", "sbi", "hdfc", "icici")
-          private val WAKE_WORDS = listOf("doom", "डूम", "jarvis", "जार्विस", "जारविस", "जारवीस", "जार्वी")
+          private val WAKE_DEV = listOf("डूम", "दूम", "डम", "डोम", "जार्विस", "जारविस", "जारवीस", "जार्वी")
+          private val WAKE_LAT = setOf("doom", "dum", "dom", "doon", "dhoom", "jarvis", "jarvish")
           private val YES_SET = setOf("yes", "yeah", "yep", "ok", "okay", "send", "sure", "haan", "हाँ", "हां", "भेजो", "करो", "bhejo", "kardo")
           private val YES_PHRASES = listOf("भेज दो", "कर दो", "go ahead", "kar do", "bhej do")
           private val NO_SET = setOf("no", "nope", "nahi", "नहीं", "नही", "mat", "मत", "cancel", "stop", "ruko", "रुको", "dont", "don't")
@@ -363,6 +431,12 @@ jobs:
               private var wakeRec: SpeechRecognizer? = null
               private var tts: TextToSpeech? = null
               private var dot: View? = null
+              private var banner: LinearLayout? = null
+              private var bannerText: TextView? = null
+              private var wave: WaveView? = null
+              private val hideRunnable = Runnable {
+                  banner?.animate()?.alpha(0f)?.setDuration(200)?.withEndAction { banner?.visibility = View.GONE }?.start()
+              }
               private var notifText = "Ready"
               @Volatile private var running = false
               @Volatile private var cancel = false
@@ -372,6 +446,7 @@ jobs:
               @Volatile private var latch: CountDownLatch? = null
               private var wakeTok = 0
               private var errCount = 0
+              private var wakeCycle = 0
               private var volDownAt = 0L
               private var volFired = false
 
@@ -382,6 +457,7 @@ jobs:
                   prefs.registerOnSharedPreferenceChangeListener(prefListener)
                   tts = TextToSpeech(this) { }
                   addDot()
+                  buildBanner()
                   startNotif()
                   applyWake(false)
               }
@@ -392,6 +468,7 @@ jobs:
               override fun onDestroy() {
                   instance = null
                   try { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) } catch (_: Exception) {}
+                  banner?.let { try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } catch (_: Exception) {} }
                   dot?.let { try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } catch (_: Exception) {} }
                   recognizer?.destroy(); wakeRec?.destroy(); tts?.shutdown()
                   super.onDestroy()
@@ -423,6 +500,62 @@ jobs:
                       (getSystemService(WINDOW_SERVICE) as WindowManager).addView(v, lp)
                       dot = v
                   } catch (_: Exception) {}
+              }
+
+              // ---------- Upar ka Listening banner (touch ke beech me nahi aata) ----------
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun buildBanner() {
+                  try {
+                      val w = WaveView(this)
+                      val t = TextView(this).apply {
+                          setTextColor(Color.WHITE); textSize = 16f; typeface = Typeface.DEFAULT_BOLD
+                          maxLines = 1; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(230); setPadding(dp(12), 0, 0, 0)
+                      }
+                      val box = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                          setPadding(dp(18), dp(10), dp(22), dp(10))
+                          background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                              intArrayOf(Color.parseColor("#F2111827"), Color.parseColor("#F21E1B4B"))).apply {
+                              cornerRadius = dp(30).toFloat(); setStroke(dp(2), Color.parseColor("#8867E8F9"))
+                          }
+                          addView(w, LinearLayout.LayoutParams(dp(64), dp(32)))
+                          addView(t)
+                          visibility = View.GONE
+                      }
+                      val lp = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT
+                      )
+                      lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      lp.y = dp(8)
+                      (getSystemService(WINDOW_SERVICE) as WindowManager).addView(box, lp)
+                      banner = box; bannerText = t; wave = w
+                  } catch (_: Exception) {}
+              }
+
+              private fun showBanner(text: String, autoHideMs: Long = 0) {
+                  ui.post {
+                      val b = banner ?: return@post
+                      bannerText?.text = text
+                      ui.removeCallbacks(hideRunnable)
+                      if (b.visibility != View.VISIBLE || b.alpha < 1f) {
+                          b.animate().cancel()
+                          if (b.visibility != View.VISIBLE) { b.alpha = 0f; b.translationY = -dp(24).toFloat(); b.visibility = View.VISIBLE }
+                          b.animate().alpha(1f).translationY(0f).setDuration(180).start()
+                      }
+                      if (autoHideMs > 0) ui.postDelayed(hideRunnable, autoHideMs)
+                  }
+              }
+
+              private fun hideBanner(delay: Long = 0) { ui.removeCallbacks(hideRunnable); ui.postDelayed(hideRunnable, delay) }
+
+              private fun feed(rms: Float) {
+                  val w = wave ?: return
+                  w.level = maxOf(w.level, ((rms + 2f) / 12f).coerceIn(0f, 1f))
               }
 
               // ---------- Notification (status; ye ऐप ko zinda rakhne me bhi madad karti hai) ----------
@@ -474,7 +607,7 @@ jobs:
                   if (onDone != null) ui.postDelayed({ finishOnce() }, 4000)
               }
 
-              private fun finish(s: String) { setStatus(s); say(s) }
+              private fun finish(s: String) { setStatus(s); say(s); showBanner(s, 3000) }
 
               // ---------- Wake word: "Hey Doom" / "Hey Jarvis" ----------
               private fun applyWake(announce: Boolean = true) {
@@ -491,27 +624,30 @@ jobs:
 
               private fun wakeListen() {
                   if (!wakeOn() || running || cmdListening || handlingWake) return
-                  if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) { setStatus("No speech service (install/update Google app)"); return }
                   wakeRec?.destroy()
                   wakeRec = SpeechRecognizer.createSpeechRecognizer(this).apply {
                       setRecognitionListener(object : RecognitionListener {
                           override fun onReadyForSpeech(p: Bundle?) {}
-                          override fun onBeginningOfSpeech() {}
-                          override fun onRmsChanged(v: Float) {}
+                          override fun onBeginningOfSpeech() { showBanner("Listening…") }
+                          override fun onRmsChanged(v: Float) { feed(v) }
                           override fun onBufferReceived(b: ByteArray?) {}
-                          override fun onEndOfSpeech() {}
+                          override fun onEndOfSpeech() { if (!handlingWake) hideBanner(1200) }
                           override fun onEvent(t: Int, p: Bundle?) {}
                           override fun onError(e: Int) {
                               val normal = e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                               if (normal) errCount = 0 else errCount++
+                              setStatus(if (normal) "Listening for Hey Doom" else "Mic error $e")
+                              if (!normal && errCount == 1) showBanner("Mic error $e", 2500)
                               resumeWakeLater(if (normal) 250L else minOf(600L * (errCount + 1), 8000L))
                           }
                           override fun onPartialResults(p: Bundle?) {
-                              p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { checkWake(it) }
+                              p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { setStatus("Heard: $it"); checkWake(it) }
                           }
                           override fun onResults(r: Bundle?) {
                               val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                               errCount = 0
+                              if (t != null) { setStatus("Heard: $t"); showBanner("Heard: " + t.take(40), 1800) }
                               if (t == null || !checkWake(t)) resumeWakeLater(250)
                           }
                       })
@@ -519,15 +655,19 @@ jobs:
                   wakeRec?.startListening(
                       Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                           .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (wakeCycle++ % 2 == 0) "hi-IN" else "en-IN")
                           .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                          .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)   // offline pack ho to bina net ke
                   )
+              }
+
+              private fun findWake(n: String): String? {
+                  WAKE_DEV.firstOrNull { n.contains(it) }?.let { return it }
+                  return n.split(Regex("[^a-z]+")).firstOrNull { it in WAKE_LAT }
               }
 
               private fun checkWake(text: String): Boolean {
                   val n = text.lowercase(Locale.ROOT)
-                  val hit = WAKE_WORDS.firstOrNull { n.contains(it) } ?: return false
+                  val hit = findWake(n) ?: return false
                   if (handlingWake) return true
                   handlingWake = true; wakeTok++
                   val rest = n.substringAfter(hit).trim(' ', ',', '.', '!', '?', '।')
@@ -537,6 +677,7 @@ jobs:
 
               private fun handleWake(rest: String) {
                   handlingWake = false
+                  showBanner("Yes boss")
                   if (rest.length >= 4) {                    // "Hey Doom, YouTube kholo" - ek hi saans me
                       say("Yes boss")
                       startTask(rest)
@@ -558,22 +699,22 @@ jobs:
                   recognizer?.destroy()
                   recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                       setRecognitionListener(object : RecognitionListener {
-                          override fun onReadyForSpeech(p: Bundle?) { setStatus("Listening…") }
+                          override fun onReadyForSpeech(p: Bundle?) { setStatus("Listening…"); showBanner("Listening…") }
                           override fun onBeginningOfSpeech() {}
-                          override fun onRmsChanged(v: Float) {}
+                          override fun onRmsChanged(v: Float) { feed(v) }
                           override fun onBufferReceived(b: ByteArray?) {}
                           override fun onEndOfSpeech() {}
                           override fun onPartialResults(p: Bundle?) {}
                           override fun onEvent(t: Int, p: Bundle?) {}
                           override fun onError(e: Int) {
                               cmdListening = false
-                              say("I did not hear anything")
+                              say("I did not hear anything"); showBanner("Did not hear anything", 2000)
                               if (wakeOn()) resumeWakeLater(2500)
                           }
                           override fun onResults(r: Bundle?) {
                               cmdListening = false
                               val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                              if (t != null) startTask(t) else { say("Sorry, I did not understand"); if (wakeOn()) resumeWakeLater(2500) }
+                              if (t != null) { showBanner("Heard: " + t.take(40)); startTask(t) } else { say("Sorry, I did not understand"); if (wakeOn()) resumeWakeLater(2500) }
                           }
                       })
                   }
@@ -585,7 +726,7 @@ jobs:
                   setStatus("Task: $task")
                   Thread {
                       try { runAgent(task) } catch (e: Exception) { finish("Error: ${e.message}") }
-                      finally { running = false; setStatus("Ready"); if (wakeOn()) resumeWakeLater(2500) }
+                      finally { running = false; setStatus("Ready"); hideBanner(3000); if (wakeOn()) resumeWakeLater(2500) }
                   }.start()
               }
 
@@ -593,7 +734,7 @@ jobs:
               private fun confirm(msg: String): Boolean {
                   confirmResult = false
                   latch = CountDownLatch(1)
-                  ui.post { say("$msg. Say yes or no.") { listenYesNo(1) } }
+                  ui.post { showBanner(msg); say("$msg. Say yes or no.") { listenYesNo(1) } }
                   latch?.await(60, TimeUnit.SECONDS)
                   return confirmResult
               }
@@ -605,9 +746,9 @@ jobs:
                   recognizer?.destroy()
                   recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                       setRecognitionListener(object : RecognitionListener {
-                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onReadyForSpeech(p: Bundle?) { showBanner("Say yes or no") }
                           override fun onBeginningOfSpeech() {}
-                          override fun onRmsChanged(v: Float) {}
+                          override fun onRmsChanged(v: Float) { feed(v) }
                           override fun onBufferReceived(b: ByteArray?) {}
                           override fun onEndOfSpeech() {}
                           override fun onPartialResults(p: Bundle?) {}
@@ -646,7 +787,7 @@ jobs:
                       val a = askGemini(task, history, pkg, screen) ?: return
                       val action = a.optString("action")
                       val thought = a.optString("thought")
-                      if (thought.isNotBlank()) { setStatus(thought); if (action != "done" && action != "fail") say(thought) }
+                      if (thought.isNotBlank()) { setStatus(thought); showBanner(thought); if (action != "done" && action != "fail") say(thought) }
                       if (action == "done" || action == "fail") { finish(a.optString("summary", "Done")); return }
                       if (a.optBoolean("needs_confirm") && !confirm(thought.ifBlank { "Should I continue" })) { finish("Cancelled"); return }
 
@@ -782,4 +923,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "apk-${{ github.run_id }}" app/build/outputs/apk/debug/app-debug.apk --title "Phone Agent #${{ github.run_number }}" --notes "app-debug.apk download karke install karo"
+          gh release create "apk-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Phone Agent #${{ github.run_number }}" --notes "app-debug.apk download karke install karo"
